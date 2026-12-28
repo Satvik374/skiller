@@ -21,10 +21,12 @@ Examples
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import struct
 import sys
+import urllib.parse
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
@@ -79,6 +81,19 @@ class Report:
     loop_check: bool = True
 
 
+def data_uri_bytes(uri: str) -> bytes | None:
+    """Decode a data: URI (base64 or percent-encoded). Return None for other URIs."""
+    if not uri.startswith("data:"):
+        return None
+    header, _, payload = uri.partition(",")
+    try:
+        if ";base64" in header.lower():
+            return base64.b64decode(payload)
+        return urllib.parse.unquote_to_bytes(payload)
+    except Exception:  # noqa: BLE001 - a broken data URI counts as unreadable
+        return None
+
+
 def load(path: Path) -> tuple[dict, list[bytes]]:
     data = path.read_bytes()
     if data[:4] == b"glTF":
@@ -102,8 +117,12 @@ def load(path: Path) -> tuple[dict, list[bytes]]:
     buffers = []
     for buf in gltf.get("buffers", []):
         uri = buf.get("uri", "")
-        if not uri or uri.startswith("data:"):
+        if not uri:
             buffers.append(b"")
+            continue
+        embedded = data_uri_bytes(uri)
+        if embedded is not None:
+            buffers.append(embedded)
             continue
         candidate = (path.parent / uri).resolve()
         buffers.append(candidate.read_bytes() if candidate.is_file() else b"")
@@ -228,17 +247,22 @@ def audit(path: Path, *, loop_check: bool = True) -> Report:
                     rep.texture_max = max(rep.texture_max, w, h)
         elif "uri" in img:
             uri = img["uri"]
-            local = (path.parent / uri).resolve()
-            if local.is_file():
-                blob = local.read_bytes()
+            blob = None
+            if uri.startswith("data:"):
+                blob = data_uri_bytes(uri)
+            else:
+                local = (path.parent / uri).resolve()
+                if local.is_file():
+                    blob = local.read_bytes()
+                else:
+                    rep.warnings.append(f"image {entry['name']}: missing file {uri}")
+            if blob is not None:
                 entry["bytes"] = len(blob)
                 w, h = image_dims(blob)
                 entry["width"], entry["height"] = w, h
                 rep.texture_bytes += len(blob)
                 if w and h:
                     rep.texture_max = max(rep.texture_max, w, h)
-            elif not uri.startswith("data:"):
-                rep.warnings.append(f"image {entry['name']}: missing file {uri}")
         rep.images.append(entry)
 
     if positions:
