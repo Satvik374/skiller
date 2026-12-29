@@ -38,6 +38,13 @@ from pathlib import Path
 
 API = "https://api.sketchfab.com/v3"
 UID_RE = re.compile(r"([0-9a-f]{32})")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# Bounds for untrusted archive data. Generous for real models, but a hostile
+# or corrupt archive must not fill the disk or RAM (zip bombs expand ~1000x).
+MAX_ARCHIVE_BYTES = 2 * 1024**3       # compressed download
+MAX_EXTRACTED_BYTES = 4 * 1024**3     # total uncompressed
+MAX_MEMBER_BYTES = 2 * 1024**3        # single file in the archive
+MAX_MEMBERS = 10_000
 
 
 def load_dotenv() -> None:
@@ -70,12 +77,21 @@ def auth_header(bearer: bool) -> dict[str, str]:
     return {"Authorization": f"{'Bearer' if bearer else 'Token'} {token()}"}
 
 
-def request(url: str, headers: dict[str, str], *, retries: int = 3) -> bytes:
+def request(url: str, headers: dict[str, str], *, retries: int = 3,
+            max_bytes: int = 64 * 1024**2) -> bytes:
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, headers={**headers, "User-Agent": "game-builder/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                return resp.read()
+                declared = resp.headers.get("Content-Length")
+                if declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise ApiError(0, f"response declares {int(declared)} bytes, "
+                                      f"over the {max_bytes}-byte limit; refusing")
+                body = resp.read(max_bytes + 1)
+                if len(body) > max_bytes:
+                    raise ApiError(0, f"response exceeds the {max_bytes}-byte "
+                                      "limit; refusing")
+                return body
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:400]
             if exc.code == 429 and attempt < retries:
@@ -157,11 +173,39 @@ def resolve_uid(value: str) -> str:
     return match.group(1)
 
 
+def validate_slug(slug: str) -> str:
+    """A slug becomes a directory that download replaces wholesale (rmtree),
+    so it must be a single safe path component — never separators or dots."""
+    if not SLUG_RE.match(slug):
+        sys.exit(f"invalid slug {slug!r}: use 1-64 chars of a-z, 0-9, '-' or "
+                 "'_', starting with a letter or digit")
+    return slug
+
+
 def safe_extract(archive: zipfile.ZipFile, dest: Path) -> None:
     dest = dest.resolve()
-    for member in archive.infolist():
-        target = (dest / member.filename).resolve()
-        if not str(target).startswith(str(dest)):
+    members = archive.infolist()
+    if len(members) > MAX_MEMBERS:
+        sys.exit(f"refusing archive with {len(members)} entries "
+                 f"(limit {MAX_MEMBERS})")
+    total = 0
+    for member in members:
+        if member.file_size > MAX_MEMBER_BYTES:
+            sys.exit(f"refusing oversized archive member {member.filename} "
+                     f"({member.file_size} bytes, limit {MAX_MEMBER_BYTES})")
+        total += member.file_size
+        if total > MAX_EXTRACTED_BYTES:
+            sys.exit(f"refusing archive expanding past {MAX_EXTRACTED_BYTES} "
+                     "bytes uncompressed")
+        # Proper containment, not a string-prefix test: a sibling like
+        # "extracted-evil" must not pass for dest "extracted". (zipfile also
+        # strips ".." itself; this stays correct if that ever changes, and
+        # rejects absolute/drive paths outright instead of rewriting them.)
+        name = member.filename.replace("\\", "/")
+        if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+            sys.exit(f"refusing unsafe path in archive: {member.filename}")
+        target = (dest / name).resolve()
+        if target != dest and not target.is_relative_to(dest):
             sys.exit(f"refusing unsafe path in archive: {member.filename}")
     archive.extractall(dest)
 
@@ -212,7 +256,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         print(f"warning: metadata unavailable ({exc})", file=sys.stderr)
 
     slug = args.slug or re.sub(r"[^a-z0-9]+", "_", (model.get("name") or uid).lower()).strip("_")[:48]
-    slug = slug or uid
+    slug = validate_slug(slug or uid)
     print(f"model   {model.get('name', uid)}  by {(model.get('user') or {}).get('username', '?')}")
     print(f"licence {(model.get('license') or {}).get('label', 'unknown')}")
     print(f"slug    {slug}")
@@ -234,7 +278,9 @@ def cmd_download(args: argparse.Namespace) -> int:
         tmp_path = Path(tmp)
         archive_path = tmp_path / "model.zip"
         print(f"fetching {gltf.get('size', 0) / 1048576:.1f} MB archive…")
-        archive_path.write_bytes(request("https://" + gltf["url"].lstrip("/").removeprefix("https://"), {}))
+        archive_path.write_bytes(request(
+            "https://" + gltf["url"].lstrip("/").removeprefix("https://"), {},
+            max_bytes=MAX_ARCHIVE_BYTES))
 
         dest = tmp_path / "extracted"
         dest.mkdir()
@@ -244,6 +290,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         glb = pick_entry(dest, (".glb",))
         gltf_file = pick_entry(dest, (".gltf",))
         target_dir = out / slug
+        if not target_dir.resolve().is_relative_to(out):
+            sys.exit(f"refusing slug {slug!r}: target escapes {out}")
         if target_dir.exists():
             shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True)

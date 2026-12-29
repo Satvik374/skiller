@@ -174,6 +174,8 @@ failures are written down.
 | `scripts/sketchfab_fetch.py` | search Sketchfab, download a model's glTF archive, extract, register licence + author |
 | `scripts/glb_audit.py` | inspect a GLB/glTF: tris, textures, skeletons, clips, bbox, loop seams; fail on budget |
 | `scripts/optimize_assets.sh` | meshopt/DRACO + KTX2 + texture downscale through gltf-transform/gltfpack |
+| `scripts/test_glb_audit.py` | tests for the audit (embedded data-URI buffers/images); run after changing `glb_audit.py` |
+| `scripts/test_sketchfab_fetch.py` | tests for download hardening (slug validation, archive bounds); run after changing `sketchfab_fetch.py` |
 
 All read `SKETCHFAB_TOKEN` from the environment. Run `--help` first.
 

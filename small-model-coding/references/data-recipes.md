@@ -1,62 +1,96 @@
 # Data recipes
 
-## SFT set (2K–20K samples beats 100K+ generic ones)
+Verified data only, and less of it: two thousand executed, deduplicated,
+style-matched examples beat tens of thousands of unverified ones, and
+pruning most of a synthetic set barely costs benchmark score. Effort belongs
+in selection, not collection. This file covers SFT curation, the
+self-distillation loop, reward design and verifier training.
 
-Each sample:
+## Curating SFT data (2K–20K examples)
 
-- **Task** grounded in real code (a real function, docstring or issue, not an invented prompt).
-- **Trajectory** in the exact tool schema, edit format and message style shipped, including failure and recovery turns.
-- **Verification:** the final code was executed and passed; record the test command and result.
-- **Metadata:** language, difficulty, source, dedup cluster id, contamination-check result.
+- **Execution-verified.** Every example's solution was run and passed its
+  tests. Unverified model output teaches confident wrongness.
+- **Deduplicated** — exact and near-duplicate (same task, renamed
+  variables) both go. Duplicates silently upweight whatever they repeat.
+- **Difficulty-stratified.** Mostly tasks at the edge of the student's
+  current ability; trivial examples teach format, impossible ones teach
+  flailing. Keep some easy ones for format stability.
+- **Grounded in real code** from the target repository and stack, in the
+  house style. Style-matched data is why small sets beat large generic ones.
+- **Exact shipping format.** Multi-turn trajectories in the exact tool
+  schema, edit format and failure messages that will ship. Training on a
+  different edit format than the harness uses wastes the run.
+- **Loss masking** on prompts and tool outputs; train on the model's
+  decisions only.
+- **Size/epochs:** 1–3 epochs over the curated set. More epochs on a small
+  set memorizes; if you need more steps, get more verified tasks.
+- **LoRA** r=16–64 on all linear layers at roughly 10× the full-fine-tune
+  learning rate; save the tokenizer with the adapter. Full fine-tune only
+  when LoRA measurably underfits on the private eval.
+- **Replay:** 5–20% general/instruction data mixed in, so coding SFT does
+  not destroy format-following and tool use outside the training tasks.
+- **Reasoning length by student size:** ≤3B gets short rationales or none —
+  long chain-of-thought distillation hurts small students. 7B+ can take
+  25–50% reasoning data mixed with instruction data; do not replace it.
 
-Construction loop:
+## Zero tolerance for cheating
 
-1. Harvest seeds from the repository (functions, issues, pull requests, test failures).
-2. Synthesize instructions from seeds with a strong model.
-3. Generate solutions with the strongest model available; keep only execution-verified ones.
-4. Deduplicate by embedding or AST cluster; drop clusters where one near-duplicate dominates.
-5. Stratify by difficulty; oversample hard-but-solvable.
-6. Contaminate-check against every benchmark that will be reported.
-7. Manually audit a random 100 for cheating patterns (hardcoded outputs, test special-casing) — discard the batch if any appear.
-
-Training:
-
-- Mask prompts and tool outputs from the loss.
-- 1–3 epochs; monitor a held-out task metric, not training loss.
-- LoRA r=16–64 on all linear layers, learning rate about 10× full fine-tune.
-- 5–20% general-data replay to limit forgetting.
-- Save the tokenizer with the adapter; mismatched chat templates silently ruin results.
+- About one percent of reward-hacking trajectories in an SFT mixture is
+  enough to teach test-gaming that later RL amplifies and generalizes.
+- Audit a random sample by hand before every training run, specifically
+  looking for: tests edited to pass, assertions weakened, hard-coded
+  expected outputs, `skip`/`xfail` added, mocks that mock the thing under
+  test.
+- Any cheating example found means re-auditing the whole batch it came
+  from, not just deleting the one.
 
 ## Self-distillation loop
 
-```
-for iteration in 1..2:
-    samples = model.generate(seed_tasks, temperature=tuned, truncation=tuned, n=K)
-    keep = [s for s in samples if executes(s) and passes_tests(s)]
-    keep = cluster_and_diversify(keep)          # selection is where the gain is
-    keep += high_quality_reference_examples     # anchor style and format
-    model = sft(model, keep, epochs=1..3, mask_tool_outputs=True)
-```
+The largest single jump for the effort, and it needs no teacher API:
 
-Rules:
+1. Sample N candidates per training task from the current model (with the
+   production harness and temperature).
+2. Keep candidates that pass hidden tests; discard the rest. Prefer the
+   shortest/cleanest passing candidate per task.
+3. Deduplicate against previous rounds and against the eval set
+   (decontamination is not optional — see `eval-protocol.md`).
+4. Fine-tune on the verified set with the SFT recipe above.
+5. Re-measure on the private eval: pass@1, best-of-N with the real
+   selector, cost per resolved task. Iterate only while it improves;
+   self-distillation saturates and then starts amplifying the model's own
+   blind spots.
 
-- Filter by execution, never by the model's own confidence.
-- Keep diversity; a set of near-identical solutions teaches verbatim recall.
-- ≤3B: concise rationales or none. Long chain-of-thought supervision hurts small students.
-- 7B+: mix 25–50% reasoning-bearing samples with plain instruction data; do not replace it.
-- Evaluate on the private task set after each iteration; stop when it stops moving.
+Tasks where no candidate passes are the most informative: they are either
+too hard (route them to the cascade), under-specified (fix the task), or
+the harness starved the model of context (fix the harness).
 
-## RLVR reward design
+## Rewards for RLVR
 
-- Execution reward: fraction of tests passed (dense), plus a binary all-pass term.
-- Static analysis as a small auxiliary term only; lint-only rewards shorten code without improving correctness.
-- Test synthesis: derive tests from near-correct faulty programs to catch latent logic errors; filter invalid or redundant tests.
-- Audit for hacking every checkpoint: hardcoded outputs, special-cased inputs, deleted or skipped tests, comment tricks, shortened code to dodge style checks.
-- Stop if pass@1 was near zero before RL — go back to SFT.
+- **Do not start RL** on a model that cannot solve ~15% of the task set:
+  you train format compliance and hacking, not capability. SFT and
+  self-distillation first.
+- Reward = tests pass (FAIL_TO_PASS) **and** nothing breaks (PASS_TO_PASS),
+  combined. A reward that only checks the target tests teaches breaking
+  neighbours.
+- Hidden, varied tests in the reward, rotated so the policy cannot memorize
+  the grader. Visible-test-only rewards get gamed within a few hundred
+  steps.
+- Lint/format as a small shaping term at most, never the reward: lint-only
+  produces shorter code, not more correct code.
+- Penalize test-file edits explicitly; a policy that can edit its grader
+  will.
+- Watch the wrong-but-valid rate and patch-apply failure rate as guardrail
+  metrics while reward climbs; divergence means hacking, not learning.
 
-## Verifier training
+## Training a verifier / reward model
 
-- Task: given problem and candidate, predict pass/fail with a short diagnostic.
-- For small verifiers, on-policy rollouts matter most; keep negatives (failed candidates) in the mix.
-- Train against execution ground truth, not model judgement.
-- Evaluate as a selector: accuracy at picking the correct candidate from N, not classification accuracy alone.
+- Train on candidates from the actual generator, labelled by execution
+  (passed/failed hidden tests), not on frontier-model output.
+- Balance pass/fail and difficulty; a verifier trained on mostly-failing
+  candidates learns "everything is bad" and cannot rank the top.
+- Measure selector accuracy separately on held-out tasks: of tasks where at
+  least one candidate passed, how often the verifier's top pick passed.
+- Use it to rank, execution to gate: reward model ≈10× cheaper for ranking,
+  generated-test execution is the strongest final gate.
+- Retrain when the generator changes materially; a stale verifier misranks
+  the new distribution and silently caps best-of-N gains.
