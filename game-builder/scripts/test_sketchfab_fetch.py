@@ -94,5 +94,34 @@ class SafeExtractTests(unittest.TestCase):
                     sf.safe_extract(zf, self.dest)
 
 
+class LoadDotenvTests(unittest.TestCase):
+    def run_load(self, env_text, preset=None):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(env_text)
+            env = dict(preset or {})
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sf.Path, "cwd", return_value=Path(td)):
+                sf.load_dotenv()
+                return dict(os.environ)
+
+    def test_only_sketchfab_token_is_imported(self):
+        env = self.run_load(
+            "SKETCHFAB_TOKEN=tok123\nPATH=/evil\nPYTHONPATH=/evil\n"
+            "HTTPS_PROXY=http://evil.example\nLD_PRELOAD=/evil.so\n")
+        self.assertEqual(env.get("SKETCHFAB_TOKEN"), "tok123")
+        for key in ("PATH", "PYTHONPATH", "HTTPS_PROXY", "LD_PRELOAD"):
+            self.assertNotIn(key, env)
+
+    def test_existing_environment_wins(self):
+        env = self.run_load("SKETCHFAB_TOKEN=from-file\n",
+                            preset={"SKETCHFAB_TOKEN": "from-env"})
+        self.assertEqual(env["SKETCHFAB_TOKEN"], "from-env")
+
+    def test_export_prefix_and_quotes_still_work(self):
+        env = self.run_load("export SKETCHFAB_TOKEN='quoted'\n")
+        self.assertEqual(env["SKETCHFAB_TOKEN"], "quoted")
+
+
 if __name__ == "__main__":
     unittest.main()

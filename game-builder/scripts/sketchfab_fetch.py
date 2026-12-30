@@ -47,6 +47,14 @@ MAX_MEMBER_BYTES = 2 * 1024**3        # single file in the archive
 MAX_MEMBERS = 10_000
 
 
+# Only these keys may be read from a .env file. Importing every key would
+# let a stray or hostile .env in the working directory rewrite PATH,
+# PYTHONPATH, proxy variables and the like for this process (and anything
+# it later spawns) -- the script needs exactly one secret, so it reads
+# exactly one.
+DOTENV_ALLOWED_KEYS = frozenset({"SKETCHFAB_TOKEN"})
+
+
 def load_dotenv() -> None:
     for name in (".env", ".env.local"):
         path = Path.cwd() / name
@@ -58,7 +66,7 @@ def load_dotenv() -> None:
                 continue
             key, value = line.split("=", 1)
             key = key.strip().removeprefix("export ").strip()
-            if key and key not in os.environ:
+            if key in DOTENV_ALLOWED_KEYS and key not in os.environ:
                 os.environ[key] = value.strip().strip("'\"")
 
 
