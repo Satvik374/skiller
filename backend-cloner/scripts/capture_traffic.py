@@ -28,7 +28,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 TOOL = "capture_traffic"
 TOOL_VERSION = "1.0.0"
@@ -120,43 +120,90 @@ def failure_text(request: Any) -> str | None:
     return str(getattr(failure, "error_text", failure))[:500]
 
 
-def normalize_origin(url: str) -> tuple[str, str]:
+def _origin_parts(url: str) -> tuple[str, str, int]:
+    """(scheme, host, effective port) for an http(s)/ws(s) URL.
+
+    ws/wss map onto http/https: a socket to wss://app.example.com is the
+    https://app.example.com origin. Raises ValueError on anything that
+    cannot be an origin (bad scheme, no host, bad port, credentials).
+    """
     parts = urlsplit(url)
-    if parts.scheme not in ("http", "https"):
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    if scheme not in ("http", "https"):
         raise ValueError(f"unsupported scheme in {url!r}; use http or https")
-    host = (parts.hostname or "").lower()
+    if parts.username or parts.password:
+        raise ValueError("credentials in an origin/URL are not accepted; "
+                         "use --headers-file or --storage-state instead")
+    host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         raise ValueError(f"missing host in {url!r}")
-    default_port = 443 if parts.scheme == "https" else 80
-    netloc = host if parts.port in (None, default_port) else f"{host}:{parts.port}"
-    return f"{parts.scheme}://{netloc}", host
+    port = parts.port  # ValueError on a malformed port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def normalize_origin(url: str) -> tuple[str, str]:
+    scheme, host, port = _origin_parts(url)
+    shown_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    netloc = shown_host if port == default_port else f"{shown_host}:{port}"
+    return f"{scheme}://{netloc}", host
+
+
+def url_for_record(url: str) -> str:
+    """URL safe to write into session/plan records: no credentials,
+    query string or fragment (all three routinely carry tokens)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable url>"
+    host = (parts.hostname or "").lower()
+    shown_host = f"[{host}]" if ":" in host else host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = shown_host if port is None else f"{shown_host}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 class Scope:
-    """Origin allowlist for the capture session."""
+    """Origin allowlist for the capture session.
+
+    An origin is scheme + host + port. Matching the host alone would
+    treat an http downgrade, or a different service on another port of
+    the same host, as authorized when it was not. --allow-subdomains
+    widens only the host part; scheme and port still have to match.
+    """
 
     def __init__(self, origins: list[str], allow_subdomains: bool = False) -> None:
         self.origins: list[str] = []
         self.hosts: list[str] = []
+        self._parts: list[tuple[str, str, int]] = []
         for origin in origins:
             normalized, host = normalize_origin(origin)
             if normalized not in self.origins:
                 self.origins.append(normalized)
+                self._parts.append(_origin_parts(origin))
             if host not in self.hosts:
                 self.hosts.append(host)
         self.allow_subdomains = allow_subdomains
 
     def allows(self, url: str) -> bool:
-        parts = urlsplit(url)
-        if parts.scheme in ("about", "data", "blob", "chrome", "devtools"):
+        scheme = urlsplit(url).scheme
+        if scheme in ("about", "data", "blob", "chrome", "devtools"):
             return True
-        if parts.scheme not in ("http", "https"):
+        try:
+            got = _origin_parts(url)
+        except ValueError:
             return False
-        host = (parts.hostname or "").lower()
-        for allowed in self.hosts:
-            if host == allowed:
+        for scheme_, host, port in self._parts:
+            if got[0] != scheme_ or got[2] != port:
+                continue
+            if got[1] == host:
                 return True
-            if self.allow_subdomains and host.endswith("." + allowed):
+            if self.allow_subdomains and got[1].endswith("." + host):
                 return True
         return False
 
@@ -168,10 +215,100 @@ class Scope:
         }
 
 
+def scoped_request_headers(
+    url: str,
+    request_headers: dict[str, str],
+    extra_headers: dict[str, str],
+    scope: Scope,
+) -> dict[str, str]:
+    """Headers for one request, with --headers-file values confined to
+    the authorized scope.
+
+    Playwright's set_extra_http_headers sends the extra headers with
+    *every* request the page makes, including third-party CDN and
+    analytics calls -- exactly where a credential must not go. Routing
+    each request through here adds them only in scope and strips any
+    stale copy out of scope.
+    """
+    extra_names = {name.lower() for name in extra_headers}
+    merged = {
+        name: value
+        for name, value in request_headers.items()
+        if name.lower() not in extra_names
+    }
+    if scope.allows(url):
+        merged.update(extra_headers)
+    return merged
+
+
+def make_route_handler(scope: Scope, extra_headers: dict[str, str],
+                       recorder: "Recorder"):
+    """Playwright route handler enforcing scope on live traffic.
+
+    Main-frame navigations out of scope are aborted before they happen
+    (detecting them after framenavigated is too late: the authenticated
+    session has already left). Subresources and iframes still load --
+    pages need their CDNs and embeds -- but without the extra headers.
+    """
+
+    def handler(route: Any, request: Any) -> None:
+        url = request.url
+        if not scope.allows(url) and _is_main_frame_navigation(request):
+            recorder.scope_violation = (
+                "navigation outside the authorized scope blocked: "
+                f"{url_for_record(url)} (add --origin for it if it is "
+                "authorized, e.g. an SSO provider)"
+            )
+            recorder.console(
+                "scope", event="blocked_navigation",
+                host=(urlsplit(url).hostname or "").lower(),
+            )
+            route.abort("blockedbyclient")
+            return
+        route.continue_(
+            headers=scoped_request_headers(
+                url, dict(request.headers), extra_headers, scope)
+        )
+
+    return handler
+
+
+def _is_main_frame_navigation(request: Any) -> bool:
+    try:
+        if not request.is_navigation_request():
+            return False
+    except Exception:
+        return False
+    try:
+        return request.frame.parent_frame is None
+    except Exception:
+        return True  # cannot prove it is an iframe: fail closed
+
+
+def screenshot_path(outdir: Path, name: str) -> Path:
+    """Flow screenshot destination, confined to the capture directory.
+
+    A flow file is input data; a name like ../../x.png must not write
+    outside --out (and Recorder never stored outdir, so this also fixes
+    screenshot steps crashing with AttributeError).
+    """
+    filename = Path(name).name
+    if not filename or filename in (".", ".."):
+        raise ValueError(f"invalid screenshot name {name!r}")
+    root = outdir.resolve()
+    path = (root / filename).resolve()
+    if path.parent != root:
+        raise ValueError(f"screenshot name {name!r} escapes the output directory")
+    return path
+
+
 class Recorder:
     """Append-only JSONL writers for WebSocket, SSE and console events."""
 
-    def __init__(self, outdir: Path, max_frame_bytes: int) -> None:
+    def __init__(self, outdir: Path, max_frame_bytes: int,
+                 scope: Scope | None = None) -> None:
+        self.outdir = outdir
+        self.scope = scope
         outdir.mkdir(parents=True, exist_ok=True)
         self.outdir = outdir
         self.max_frame_bytes = max_frame_bytes
@@ -207,6 +344,12 @@ class Recorder:
         return self._sockets[key]
 
     def ws_frame(self, ws: Any, direction: str, payload: Any) -> None:
+        url = getattr(ws, "url", None)
+        if self.scope is not None and url and not self.scope.allows(url):
+            # The page opened it, but its frames are out-of-scope data;
+            # do not record them into the capture.
+            self.counts["scope_denials"] += 1
+            return
         raw: bytes
         encoding = "utf-8"
         if isinstance(payload, (bytes, bytearray)):
@@ -242,6 +385,10 @@ class Recorder:
 
     def sse(self, events: list[dict[str, Any]]) -> None:
         for event in events:
+            url = event.get("url")
+            if self.scope is not None and url and not self.scope.allows(str(url)):
+                self.counts["scope_denials"] += 1
+                continue
             self._seq["sse"] += 1
             self.counts["sse_events"] += 1
             record = {
@@ -324,7 +471,9 @@ def run_flow(
                     raise ValueError("goto requires a url in 'value'")
                 target = urljoin(base_url, target)
                 if not scope.allows(target):
-                    raise ScopeViolation(f"flow step {index}: navigation outside scope: {target}")
+                    raise ScopeViolation(
+                        f"flow step {index}: navigation outside scope: "
+                        f"{url_for_record(target)}")
                 page.goto(target, wait_until="domcontentloaded", timeout=wait_ms)
             elif action == "click":
                 page.locator(str(selector)).first.click(timeout=wait_ms)
@@ -355,7 +504,8 @@ def run_flow(
                 page.locator(str(selector)).first.check(timeout=wait_ms)
             elif action == "screenshot":
                 name = str(step.get("name") or f"step-{index:03d}.png")
-                page.screenshot(path=str(Path(recorder.outdir) / name), full_page=False)
+                page.screenshot(path=str(screenshot_path(recorder.outdir, name)),
+                                full_page=False)
             recorder.console("flow", step=index, action=action, status="ok")
         except ScopeViolation:
             raise
@@ -442,7 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ORIGIN",
-        help="authorized origin (repeatable). Defaults to the origin of --url",
+        help="authorized origin, scheme+host+port (repeatable). Defaults to "
+        "the origin of --url; main-frame navigations outside it are blocked",
     )
     parser.add_argument(
         "--allow-subdomains",
@@ -491,7 +642,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--headers-file",
         metavar="PATH",
-        help="JSON object of extra HTTP headers (keep credentials out of argv)",
+        help="JSON object of extra HTTP headers, sent only to in-scope "
+        "origins (keep credentials out of argv)",
     )
     parser.add_argument(
         "--ignore-https-errors",
@@ -539,6 +691,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[capture] error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    if not scope.allows(args.url):
+        print(
+            f"[capture] error: starting URL {url_for_record(args.url)} is "
+            f"outside the authorized scope {scope.origins}; add --origin "
+            "for it if it is authorized",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
     outdir = Path(args.out).expanduser()
     stop_file = Path(args.stop_file).expanduser() if args.stop_file else None
     flow_steps: list[dict[str, Any]] = []
@@ -564,7 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     plan = {
         "tool": TOOL,
         "tool_version": TOOL_VERSION,
-        "target": {"url": args.url, "origin": start_origin, "host": start_host},
+        "target": {"url": url_for_record(args.url), "origin": start_origin,
+                   "host": start_host},
         "scope": scope.describe(),
         "out": str(outdir),
         "mode": "flow" if flow_steps else "interactive",
@@ -608,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_NO_PLAYWRIGHT
 
-    recorder = Recorder(outdir, args.max_frame_bytes)
+    recorder = Recorder(outdir, args.max_frame_bytes, scope=scope)
     started_at = utc_now()
     started_monotonic = time.monotonic()
     stop = threading.Event()
@@ -638,8 +800,10 @@ def main(argv: list[str] | None = None) -> int:
                 context_kwargs["storage_state"] = str(state_path)
             context = browser.new_context(**context_kwargs)
             context.add_init_script(SSE_INIT_SCRIPT)
-            if headers:
-                context.set_extra_http_headers(headers)
+            # Route every request: blocks main-frame navigations out of
+            # scope and confines --headers-file credentials to it.
+            # (set_extra_http_headers would send them to third parties.)
+            context.route("**/*", make_route_handler(scope, headers, recorder))
 
             page = context.new_page()
             page.set_default_timeout(args.timeout_ms)
@@ -693,13 +857,16 @@ def main(argv: list[str] | None = None) -> int:
                     return
                 if scope.allows(frame.url):
                     return
-                recorder.scope_violation = f"navigation left the authorized scope: {frame.url}"
-                scope_errors.append(frame.url)
+                recorder.scope_violation = (
+                    "navigation left the authorized scope: "
+                    f"{url_for_record(frame.url)}"
+                )
+                scope_errors.append(url_for_record(frame.url))
 
             page.on("request", on_request)
             page.on("framenavigated", on_navigated)
 
-            print(f"[capture] Opening {args.url}", flush=True)
+            print(f"[capture] Opening {url_for_record(args.url)}", flush=True)
             page.goto(args.url, wait_until="domcontentloaded", timeout=args.timeout_ms)
             recorder.harvest(page)
 
@@ -729,8 +896,16 @@ def main(argv: list[str] | None = None) -> int:
         scope_errors.append(str(exc))
         exit_code = EXIT_SCOPE
     except Exception as exc:  # noqa: BLE001 - report a clean failure for the operator
-        print(f"[capture] error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        exit_code = EXIT_ERROR
+        if recorder.scope_violation:
+            # e.g. page.goto raised because the route handler aborted an
+            # out-of-scope navigation.
+            print(f"[capture] scope violation: {recorder.scope_violation}",
+                  file=sys.stderr)
+            scope_errors.append(recorder.scope_violation)
+            exit_code = EXIT_SCOPE
+        else:
+            print(f"[capture] error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            exit_code = EXIT_ERROR
     finally:
         if context is not None:
             try:
@@ -748,7 +923,8 @@ def main(argv: list[str] | None = None) -> int:
     session = {
         "tool": TOOL,
         "tool_version": TOOL_VERSION,
-        "target": {"start_url": args.url, "origin": start_origin, "host": start_host},
+        "target": {"start_url": url_for_record(args.url),
+                   "origin": start_origin, "host": start_host},
         "scope": scope.describe(),
         "browser": browser_meta,
         "mode": "flow" if flow_steps else "interactive",

@@ -110,7 +110,13 @@ Phase 5 until Phase 3 is reviewed.
 
 Write `recon/00-scope.md` with: target origin(s), the authorization basis from Rule 1, the
 account(s) used, the user journeys in scope, and an explicit out-of-scope list. Set
-`--origin` accordingly so the capture script refuses to leave that origin.
+`--origin` accordingly so the capture script refuses to leave that origin. An origin is
+scheme + host + port (`https://app.example.com` does not authorize the `http://` downgrade
+or `:8443` on the same host; `--allow-subdomains` widens only the host). If sign-in
+redirects to an SSO provider, add that origin explicitly or the navigation is blocked.
+`--headers-file` credentials are sent only to in-scope origins, never to the third-party
+CDN/analytics requests the page makes. Scope behaviour is covered by
+`scripts/test_capture_traffic.py`; run it after changing `capture_traffic.py`.
 
 ### Phase 1 — Capture traffic
 
