@@ -114,13 +114,18 @@ class FakeFrame:
 
 
 class FakeRequest:
-    def __init__(self, url, navigation=False, frame=None, headers=None):
+    def __init__(self, url, navigation=False, frame=None, headers=None,
+                 resource_type=None, navigation_error=False):
         self.url = url
         self._navigation = navigation
         self.frame = frame if frame is not None else FakeFrame()
         self.headers = headers or {}
+        self.resource_type = resource_type
+        self._navigation_error = navigation_error
 
     def is_navigation_request(self):
+        if self._navigation_error:
+            raise RuntimeError("request detached")
         return self._navigation
 
 
@@ -177,6 +182,79 @@ class RouteHandlerTests(unittest.TestCase):
             "https://embed.example.net/widget", navigation=True, frame=frame))
         self.assertIsNone(route.aborted)
         self.assertNotIn("Authorization", route.continued)
+
+
+    def test_navigation_check_failure_fails_closed_for_documents(self):
+        # If Playwright cannot say whether this is a navigation, an
+        # out-of-scope document must not slip through on the error path.
+        route = FakeRoute()
+        self.handler(route, FakeRequest(
+            "https://evil.test/phish", navigation_error=True,
+            resource_type="document"))
+        self.assertEqual(route.aborted, "blockedbyclient")
+        self.assertIsNone(route.continued)
+
+    def test_navigation_check_failure_unknown_type_fails_closed(self):
+        route = FakeRoute()
+        self.handler(route, FakeRequest(
+            "https://evil.test/phish", navigation_error=True))
+        self.assertEqual(route.aborted, "blockedbyclient")
+
+    def test_navigation_check_failure_subresource_still_loads(self):
+        # A known subresource is not a navigation even when the
+        # navigation probe fails: it loads, still without credentials.
+        route = FakeRoute()
+        self.handler(route, FakeRequest(
+            "https://cdn.example.net/app.js", navigation_error=True,
+            resource_type="script"))
+        self.assertIsNone(route.aborted)
+        self.assertNotIn("Authorization", route.continued)
+
+
+class ContextKwargsTests(unittest.TestCase):
+    def _args(self, **overrides):
+        values = {"width": 1440, "height": 900, "har_content": "embed",
+                  "ignore_https_errors": False, "storage_state": None}
+        values.update(overrides)
+        return type("Args", (), values)()
+
+    def test_service_workers_blocked_so_routing_cannot_be_bypassed(self):
+        # Playwright does not route requests a service worker
+        # intercepts: with SWs allowed, scope confinement and header
+        # stripping silently stop applying to SW-handled traffic.
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = ct.build_context_kwargs(self._args(), Path(tmp))
+        self.assertEqual(kwargs["service_workers"], "block")
+        self.assertEqual(kwargs["record_har_path"],
+                         str(Path(tmp) / "network.har"))
+        self.assertEqual(kwargs["record_har_content"], "embed")
+
+    def test_storage_state_passed_through_and_must_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text("{}")
+            kwargs = ct.build_context_kwargs(
+                self._args(storage_state=str(state)), Path(tmp))
+            self.assertEqual(kwargs["storage_state"], str(state))
+            with self.assertRaises(FileNotFoundError):
+                ct.build_context_kwargs(
+                    self._args(storage_state=str(Path(tmp) / "nope.json")),
+                    Path(tmp))
+
+    def test_dry_run_plan_reports_blocked_service_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import contextlib
+            import io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = ct.main([
+                    "--url", "https://app.example.com",
+                    "--out", str(Path(tmp) / "capture"),
+                    "--dry-run",
+                ])
+            self.assertEqual(code, ct.EXIT_OK)
+            plan = json.loads(buf.getvalue())
+            self.assertEqual(plan["service_workers"], "block")
 
 
 class RecorderConfinementTests(unittest.TestCase):

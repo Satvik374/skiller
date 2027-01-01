@@ -140,6 +140,18 @@ Treat `recon/capture/` as sensitive: it contains live cookies in `storage_state.
 unmasked bodies. Never commit it, never upload it, add it to `.gitignore`, and mask before
 sharing. If a session token leaks into the workspace, say so and rotate it.
 
+Two capture semantics to keep in mind. Service workers are blocked
+(`service_workers="block"`): Playwright routing does not intercept requests a service
+worker handles, so an allowed SW could fetch out of scope or answer navigations from
+cache without the scope/header confinement ever seeing the traffic. The trade-off is
+that PWA offline, background-sync and push behaviour will not run during capture — the
+HAR then shows the real network contract instead of cache hits. And the HAR is
+context-wide and unredacted: scope confinement keeps `--headers-file` credentials and
+main-frame navigation inside the authorized origin, but `network.har` still records
+the third-party subresources that loaded headerless, with their full URLs, cookies and
+bodies. Confinement is not HAR redaction; use `parse_har.py --origin` to drop
+off-origin endpoints when distilling, and never share the raw HAR as if it were scoped.
+
 ### Phase 2 — Distil endpoints and schemas
 
 ```bash

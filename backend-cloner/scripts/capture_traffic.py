@@ -278,11 +278,48 @@ def _is_main_frame_navigation(request: Any) -> bool:
         if not request.is_navigation_request():
             return False
     except Exception:
-        return False
+        # The probe failed (e.g. a detached request). Failing open here
+        # would let an out-of-scope main-frame navigation through on
+        # exactly the path meant to block it, so fall back to the
+        # resource type: a known subresource is not a navigation, but
+        # a document -- or an unknown type -- is treated as one.
+        if getattr(request, "resource_type", None) not in (None, "document"):
+            return False
     try:
         return request.frame.parent_frame is None
     except Exception:
         return True  # cannot prove it is an iframe: fail closed
+
+
+def build_context_kwargs(args: Any, outdir: Path) -> dict[str, Any]:
+    """Browser-context options for a capture.
+
+    Service workers are blocked: Playwright routing does not intercept
+    requests a service worker handles, so an allowed SW could fetch
+    out-of-scope URLs (or answer navigations from cache) without the
+    route handler ever seeing them -- scope confinement and header
+    stripping would silently stop applying. Blocking registration
+    keeps every request on the routed, HAR-recorded network path; the
+    trade-off is that PWA offline/push behaviour is absent during
+    capture, which is the right default for observing the backend
+    contract. Note the HAR itself is context-wide and unredacted: it
+    also contains the third-party subresources that loaded headerless
+    (full URLs, cookies and bodies), so treat network.har as sensitive
+    even though extra headers never left the scope.
+    """
+    kwargs: dict[str, Any] = {
+        "viewport": {"width": args.width, "height": args.height},
+        "record_har_path": str(outdir / "network.har"),
+        "record_har_content": args.har_content,
+        "ignore_https_errors": bool(args.ignore_https_errors),
+        "service_workers": "block",
+    }
+    if args.storage_state:
+        state_path = Path(args.storage_state).expanduser()
+        if not state_path.exists():
+            raise FileNotFoundError(f"storage state not found: {state_path}")
+        kwargs["storage_state"] = str(state_path)
+    return kwargs
 
 
 def screenshot_path(outdir: Path, name: str) -> Path:
@@ -734,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
         "browser": args.browser,
         "headed": bool(args.headed),
         "har_content": args.har_content,
+        "service_workers": "block",
         "duration_seconds": args.duration,
         "artifacts": [
             "network.har",
@@ -787,18 +825,9 @@ def main(argv: list[str] | None = None) -> int:
             browser = engine.launch(**launch_kwargs)
             browser_meta["version"] = browser.version
 
-            context_kwargs: dict[str, Any] = {
-                "viewport": {"width": args.width, "height": args.height},
-                "record_har_path": str(outdir / "network.har"),
-                "record_har_content": args.har_content,
-                "ignore_https_errors": bool(args.ignore_https_errors),
-            }
-            if args.storage_state:
-                state_path = Path(args.storage_state).expanduser()
-                if not state_path.exists():
-                    raise FileNotFoundError(f"storage state not found: {state_path}")
-                context_kwargs["storage_state"] = str(state_path)
-            context = browser.new_context(**context_kwargs)
+            # service_workers="block" inside: a service worker would
+            # bypass context.route entirely (see build_context_kwargs).
+            context = browser.new_context(**build_context_kwargs(args, outdir))
             context.add_init_script(SSE_INIT_SCRIPT)
             # Route every request: blocks main-frame navigations out of
             # scope and confines --headers-file credentials to it.
@@ -930,6 +959,7 @@ def main(argv: list[str] | None = None) -> int:
         "mode": "flow" if flow_steps else "interactive",
         "flow_steps": len(flow_steps),
         "har_content": args.har_content,
+        "service_workers": "block",
         "started_at": started_at,
         "ended_at": utc_now(),
         "duration_seconds": duration,
